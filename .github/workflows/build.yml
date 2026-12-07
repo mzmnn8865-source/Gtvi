@@ -60,6 +60,24 @@ jobs:
           chmod -R +x "$TC/bin" || true
           echo "OO_PS4_TOOLCHAIN=$TC" >> $GITHUB_ENV
 
+      - name: Patch Makefile for new toolchain
+        run: |
+          {
+            echo 'TC := $(OO_PS4_TOOLCHAIN)'
+            echo 'OUT := build'
+            echo 'CFLAGS := -target x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c -isysroot $(TC) -isystem $(TC)/include -O2'
+            echo 'LDFLAGS := -m elf_x86_64 -pie --script $(TC)/link.x --eh-frame-hdr -L$(TC)/lib'
+            echo 'LIBS := -lc -lkernel -lSceVideoOut -lSceAudioOut -lSceUserService -lSceSysmodule'
+            echo ''
+            echo 'all: $(OUT)/eboot.elf'
+            echo '$(OUT)/main.o: src/main.c src/pl_mpeg.h'
+            printf '\tmkdir -p $(OUT)\n'
+            printf '\tclang $(CFLAGS) -o $@ $<\n'
+            echo '$(OUT)/eboot.elf: $(OUT)/main.o'
+            printf '\tld.lld $(LDFLAGS) $(TC)/lib/crt1.o $< $(LIBS) -o $@\n'
+          } > "$P/Makefile"
+          cat -A "$P/Makefile" | head -20
+
       - name: Build
         run: cd "$P" && chmod +x build.sh && ./build.sh
 
