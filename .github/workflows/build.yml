@@ -80,6 +80,10 @@ jobs:
           # newer create-fself has no --paramsfo flag; use --paid instead
           sed -i 's| --paramsfo pkg/sce_sys/param.sfo| --paid 0x3800000000000011|' "$P/build.sh"
           grep -n "create-fself" "$P/build.sh"
+          # gp4 must live inside pkg/ so file paths resolve relative to pkg/
+          sed -i 's|-out \.\./gta6\.gp4|-out gta6.gp4|' "$P/build.sh"
+          sed -i 's|pkg_build gta6\.gp4 \.|pkg_build pkg/gta6.gp4 .|' "$P/build.sh"
+          grep -n "gp4" "$P/build.sh"
 
       - name: Build
         run: cd "$P" && chmod +x build.sh && ./build.sh
