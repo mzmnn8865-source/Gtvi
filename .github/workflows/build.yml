@@ -49,7 +49,11 @@ jobs:
           echo "Using: $URL"
           mkdir -p $HOME/oo && cd $HOME/oo
           curl -fL -o tc.bin "$URL"
-          if file tc.bin | grep -qi zip; then unzip -q tc.bin; else tar xf tc.bin; fi
+          case "$URL" in
+            *.zip) unzip -q tc.bin ;;
+            *) tar xzf tc.bin ;;
+          esac
+          ls $HOME/oo | head
           LX=$(find $HOME/oo -name link.x | head -1)
           echo "link.x at: $LX"
           TC=$(dirname "$LX")
