@@ -7,21 +7,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unpack project
+      - name: Unpack project zip
         run: |
           set -e
-          unzip -q GTA_VI.zip
-          [ -f input.mp4 ] && cp input.mp4 GTA_VI/video/input.mp4 || true
-          [ -f icon0.png ] && cp icon0.png GTA_VI/sce_sys/icon0.png || true
-          [ -f pic0.png ] && cp pic0.png GTA_VI/sce_sys/pic0.png || true
-          [ -f pic1.png ] && cp pic1.png GTA_VI/sce_sys/pic1.png || true
-          ls GTA_VI/video
+          Z=$(ls *.zip | head -1)
+          echo "Using zip: $Z"
+          mkdir proj && unzip -q "$Z" -d proj
+          B=$(find proj -name build.sh | head -1)
+          [ -n "$B" ] || { echo "build.sh not found inside the zip"; exit 1; }
+          P=$(dirname "$B")
+          echo "P=$P" >> $GITHUB_ENV
+          mkdir -p "$P/video" "$P/sce_sys"
+          # images anywhere in the zip -> sce_sys
+          for f in icon0.png pic0.png pic1.png; do
+            F=$(find proj -name "$f" | head -1)
+            [ -n "$F" ] && [ "$F" != "$P/sce_sys/$f" ] && cp "$F" "$P/sce_sys/$f" || true
+          done
+          # video: if not named input.*, take the first video file found
+          if ! ls "$P"/video/input.* >/dev/null 2>&1; then
+            V=$(find proj -type f \( -iname "*.mp4" -o -iname "*.mkv" -o -iname "*.avi" -o -iname "*.mov" -o -iname "*.webm" \) | head -1)
+            [ -n "$V" ] || { echo "No video found in the zip"; exit 1; }
+            cp "$V" "$P/video/input.${V##*.}"
+          fi
+          ls -la "$P/video" "$P/sce_sys"
 
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y clang lld ffmpeg make jq unzip
 
       - name: Download pl_mpeg.h
-        run: curl -fL -o GTA_VI/src/pl_mpeg.h https://raw.githubusercontent.com/phoboslab/pl_mpeg/master/pl_mpeg.h
+        run: curl -fL -o "$P/src/pl_mpeg.h" https://raw.githubusercontent.com/phoboslab/pl_mpeg/master/pl_mpeg.h
 
       - name: Download OpenOrbis toolchain
         run: |
@@ -41,12 +55,12 @@ jobs:
           echo "OO_PS4_TOOLCHAIN=$TC" >> $GITHUB_ENV
 
       - name: Build
-        run: cd GTA_VI && chmod +x build.sh && ./build.sh
+        run: cd "$P" && chmod +x build.sh && ./build.sh
 
       - name: Upload result
         uses: actions/upload-artifact@v4
         with:
           name: GTA_VI_result
           path: |
-            GTA_VI/*.pkg
-            GTA_VI/pkg/
+            ${{ env.P }}/*.pkg
+            ${{ env.P }}/pkg/
