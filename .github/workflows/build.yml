@@ -77,6 +77,9 @@ jobs:
             printf '\tld.lld $(LDFLAGS) $(TC)/lib/crt1.o $< $(LIBS) -o $@\n'
           } > "$P/Makefile"
           cat -A "$P/Makefile" | head -20
+          # newer create-fself has no --paramsfo flag; use --paid instead
+          sed -i 's| --paramsfo pkg/sce_sys/param.sfo| --paid 0x3800000000000011|' "$P/build.sh"
+          grep -n "create-fself" "$P/build.sh"
 
       - name: Build
         run: cd "$P" && chmod +x build.sh && ./build.sh
