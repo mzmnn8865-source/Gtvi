@@ -4,6 +4,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    env:
+      DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -17,15 +19,13 @@ jobs:
           mkdir proj && unzip -q "$Z" -d proj
           B=$(find proj -name build.sh | head -1)
           [ -n "$B" ] || { echo "build.sh not found inside the zip"; exit 1; }
-          P=$(dirname "$B")
+          P=$(cd "$(dirname "$B")" && pwd)
           echo "P=$P" >> $GITHUB_ENV
-          mkdir -p "$P/video" "$P/sce_sys"
-          # images anywhere in the zip -> sce_sys
+          mkdir -p "$P/video" "$P/sce_sys" "$P/src"
           for f in icon0.png pic0.png pic1.png; do
             F=$(find proj -name "$f" | head -1)
-            [ -n "$F" ] && [ "$F" != "$P/sce_sys/$f" ] && cp "$F" "$P/sce_sys/$f" || true
+            if [ -n "$F" ] && [ "$(realpath "$F")" != "$(realpath -m "$P/sce_sys/$f")" ]; then cp "$F" "$P/sce_sys/$f"; fi
           done
-          # video: if not named input.*, take the first video file found
           if ! ls "$P"/video/input.* >/dev/null 2>&1; then
             V=$(find proj -type f \( -iname "*.mp4" -o -iname "*.mkv" -o -iname "*.avi" -o -iname "*.mov" -o -iname "*.webm" \) | head -1)
             [ -n "$V" ] || { echo "No video found in the zip"; exit 1; }
@@ -44,7 +44,6 @@ jobs:
           set -e
           API=https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest
           curl -s "$API" > rel.json
-          echo "Assets:"; jq -r '.assets[].name' rel.json
           URL=$(jq -r '[.assets[].browser_download_url | select(test("linux";"i"))][0] // .assets[0].browser_download_url' rel.json)
           echo "Using: $URL"
           mkdir -p $HOME/oo && cd $HOME/oo
@@ -53,40 +52,99 @@ jobs:
             *.zip) unzip -q tc.bin ;;
             *) tar xzf tc.bin ;;
           esac
-          ls $HOME/oo | head
           LX=$(find $HOME/oo -name link.x | head -1)
-          echo "link.x at: $LX"
           TC=$(dirname "$LX")
           chmod -R +x "$TC/bin" || true
           echo "OO_PS4_TOOLCHAIN=$TC" >> $GITHUB_ENV
 
-      - name: Patch Makefile for new toolchain
+      - name: Build (self-contained, does not use build.sh)
         run: |
-          {
-            echo 'TC := $(OO_PS4_TOOLCHAIN)'
-            echo 'OUT := build'
-            echo 'CFLAGS := -target x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c -isysroot $(TC) -isystem $(TC)/include -O2'
-            echo 'LDFLAGS := -m elf_x86_64 -pie --script $(TC)/link.x --eh-frame-hdr -L$(TC)/lib'
-            echo 'LIBS := -lc -lkernel -lSceVideoOut -lSceAudioOut -lSceUserService -lSceSysmodule'
-            echo ''
-            echo 'all: $(OUT)/eboot.elf'
-            echo '$(OUT)/main.o: src/main.c src/pl_mpeg.h'
-            printf '\tmkdir -p $(OUT)\n'
-            printf '\tclang $(CFLAGS) -o $@ $<\n'
-            echo '$(OUT)/eboot.elf: $(OUT)/main.o'
-            printf '\tld.lld $(LDFLAGS) $(TC)/lib/crt1.o $< $(LIBS) -o $@\n'
-          } > "$P/Makefile"
-          cat -A "$P/Makefile" | head -20
-          # newer create-fself has no --paramsfo flag; use --paid instead
-          sed -i 's| --paramsfo pkg/sce_sys/param.sfo| --paid 0x3800000000000011|' "$P/build.sh"
-          grep -n "create-fself" "$P/build.sh"
-          # gp4 must live inside pkg/ so file paths resolve relative to pkg/
-          sed -i 's|-out \.\./gta6\.gp4|-out gta6.gp4|' "$P/build.sh"
-          sed -i 's|pkg_build gta6\.gp4 \.|pkg_build pkg/gta6.gp4 .|' "$P/build.sh"
-          grep -n "gp4" "$P/build.sh"
+          set -e
+          cd "$P"
+          BIN="$OO_PS4_TOOLCHAIN/bin/linux"
+          TC="$OO_PS4_TOOLCHAIN"
+          TITLE="GTA VI"; TITLE_ID="GTAV60006"; CONTENT_ID="IV0000-GTAV60006_00-GTAVIVIDEO000000"
+          find . -type f -exec touch {} +
 
-      - name: Build
-        run: cd "$P" && chmod +x build.sh && ./build.sh
+          echo "== 1) convert video =="
+          INPUT=$(ls video/input.* | head -n1)
+          ffmpeg -nostats -loglevel error -y -i "$INPUT" \
+            -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2" \
+            -r 30 -c:v mpeg1video -b:v 3500k -c:a mp2 -ar 48000 -ac 2 -b:a 192k -f mpeg video/video.mpg
+          ls -la video/video.mpg
+
+          echo "== 2) param.sfo =="
+          rm -rf pkg && mkdir -p pkg/sce_sys pkg/video
+          cp sce_sys/icon0.png pkg/sce_sys/
+          EXTRA=""
+          for f in pic0.png pic1.png; do
+            if [ -f "sce_sys/$f" ]; then cp "sce_sys/$f" pkg/sce_sys/; EXTRA="$EXTRA sce_sys/$f"; fi
+          done
+          S="$BIN/PkgTool.Core sfo_setentry pkg/sce_sys/param.sfo"
+          $BIN/PkgTool.Core sfo_new pkg/sce_sys/param.sfo
+          $S APP_TYPE --type Integer --maxsize 4 --value 0
+          $S APP_VER --type Utf8 --maxsize 8 --value "01.00"
+          $S ATTRIBUTE --type Integer --maxsize 4 --value 0
+          $S CATEGORY --type Utf8 --maxsize 4 --value "gd"
+          $S CONTENT_ID --type Utf8 --maxsize 48 --value "$CONTENT_ID"
+          $S DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+          $S FORMAT --type Utf8 --maxsize 4 --value "obs"
+          $S PARENTAL_LEVEL --type Integer --maxsize 4 --value 1
+          $S SYSTEM_VER --type Integer --maxsize 4 --value 0
+          $S TITLE --type Utf8 --maxsize 128 --value "$TITLE"
+          $S TITLE_ID --type Utf8 --maxsize 12 --value "$TITLE_ID"
+          $S VERSION --type Utf8 --maxsize 8 --value "01.00"
+
+          echo "== 3) compile =="
+          mkdir -p build
+          clang -target x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c \
+            -isysroot "$TC" -isystem "$TC/include" -O2 -o build/main.o src/main.c
+          ld.lld -m elf_x86_64 -pie --script "$TC/link.x" --eh-frame-hdr -L"$TC/lib" \
+            "$TC/lib/crt1.o" build/main.o -lc -lkernel -lSceVideoOut -lSceAudioOut -lSceUserService -lSceSysmodule \
+            -o build/eboot.elf
+          $BIN/create-fself -in=build/eboot.elf -out=build/eboot.oelf --eboot pkg/eboot.bin --paid 0x3800000000000011
+          cp video/video.mpg pkg/video/
+
+          echo "== 4) gp4 =="
+          cd pkg
+          FILES="eboot.bin sce_sys/param.sfo sce_sys/icon0.png video/video.mpg$EXTRA"
+          for f in $FILES; do [ -f "$f" ] || { echo "MISSING FILE in pkg: $f"; exit 1; }; done
+          {
+            echo '<?xml version="1.0"?>'
+            echo '<psproject fmt="gp4" version="1000">'
+            echo '  <volume>'
+            echo '    <volume_type>pkg_ps4_app</volume_type>'
+            echo '    <volume_id>PS4VOLUME</volume_id>'
+            echo "    <volume_ts>$(date '+%Y-%m-%d %H:%M:%S')</volume_ts>"
+            echo "    <package content_id=\"$CONTENT_ID\" passcode=\"00000000000000000000000000000000\" storage_type=\"digital50\" app_type=\"full\" />"
+            echo '    <chunk_info chunk_count="1" scenario_count="1">'
+            echo '      <chunks><chunk id="0" label="Chunk #0" /></chunks>'
+            echo '      <scenarios default_id="0"><scenario id="0" type="sp" initial_chunk_count="1" label="Scenario #0">0</scenario></scenarios>'
+            echo '    </chunk_info>'
+            echo '  </volume>'
+            echo '  <files img_no="0">'
+            for f in $FILES; do echo "    <file targ_path=\"$f\" orig_path=\"$f\" />"; done
+            echo '  </files>'
+            echo '  <rootdir>'
+            echo '    <dir targ_name="sce_sys" />'
+            echo '    <dir targ_name="video" />'
+            echo '  </rootdir>'
+            echo '</psproject>'
+          } > gta6.gp4
+          echo "--- gta6.gp4 ---"; cat gta6.gp4
+          echo "--- pkg tree ---"; find . -type f -exec ls -la {} +
+          cd ..
+
+          echo "== 5) package =="
+          if ! $BIN/PkgTool.Core pkg_build pkg/gta6.gp4 . ; then
+            echo "!! first attempt failed, trying with create-gp4 output"
+            cd pkg
+            $BIN/create-gp4 -out gta6.gp4 --content-id="$CONTENT_ID" --files "$FILES"
+            cat gta6.gp4
+            cd ..
+            $BIN/PkgTool.Core pkg_build pkg/gta6.gp4 .
+          fi
+          ls -la *.pkg
 
       - name: Upload result
         uses: actions/upload-artifact@v4
