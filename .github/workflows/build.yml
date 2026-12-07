@@ -1,0 +1,52 @@
+name: Build GTA VI PKG
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        run: |
+          set -e
+          unzip -q GTA_VI.zip
+          [ -f input.mp4 ] && cp input.mp4 GTA_VI/video/input.mp4 || true
+          [ -f icon0.png ] && cp icon0.png GTA_VI/sce_sys/icon0.png || true
+          [ -f pic0.png ] && cp pic0.png GTA_VI/sce_sys/pic0.png || true
+          [ -f pic1.png ] && cp pic1.png GTA_VI/sce_sys/pic1.png || true
+          ls GTA_VI/video
+
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y clang lld ffmpeg make jq unzip
+
+      - name: Download pl_mpeg.h
+        run: curl -fL -o GTA_VI/src/pl_mpeg.h https://raw.githubusercontent.com/phoboslab/pl_mpeg/master/pl_mpeg.h
+
+      - name: Download OpenOrbis toolchain
+        run: |
+          set -e
+          API=https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest
+          curl -s "$API" > rel.json
+          echo "Assets:"; jq -r '.assets[].name' rel.json
+          URL=$(jq -r '[.assets[].browser_download_url | select(test("linux";"i"))][0] // .assets[0].browser_download_url' rel.json)
+          echo "Using: $URL"
+          mkdir -p $HOME/oo && cd $HOME/oo
+          curl -fL -o tc.bin "$URL"
+          if file tc.bin | grep -qi zip; then unzip -q tc.bin; else tar xf tc.bin; fi
+          LX=$(find $HOME/oo -name link.x | head -1)
+          echo "link.x at: $LX"
+          TC=$(dirname "$LX")
+          chmod -R +x "$TC/bin" || true
+          echo "OO_PS4_TOOLCHAIN=$TC" >> $GITHUB_ENV
+
+      - name: Build
+        run: cd GTA_VI && chmod +x build.sh && ./build.sh
+
+      - name: Upload result
+        uses: actions/upload-artifact@v4
+        with:
+          name: GTA_VI_result
+          path: |
+            GTA_VI/*.pkg
+            GTA_VI/pkg/
