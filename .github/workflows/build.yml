@@ -10,7 +10,9 @@ jobs:
       - name: Unpack project zip
         run: |
           set -e
-          Z=$(ls *.zip | head -1)
+          echo "Files in repo:"; find . -not -path './.git/*' -type f | head -50
+          Z=$(find . -not -path './.git/*' -iname '*.zip' | head -1)
+          [ -n "$Z" ] || { echo "ERROR: no .zip file found in the repository"; exit 1; }
           echo "Using zip: $Z"
           mkdir proj && unzip -q "$Z" -d proj
           B=$(find proj -name build.sh | head -1)
