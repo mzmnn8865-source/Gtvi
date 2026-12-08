@@ -1,31 +1,36 @@
 name: Build GTA VI PKG
 on:
   workflow_dispatch:
+    inputs:
+      short_test:
+        description: "Test mode: use only the first 10 seconds of the video (fast, small PKG)"
+        type: boolean
+        default: true
 jobs:
   build:
     runs-on: ubuntu-22.04
+    env:
+      DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"
+      SHORT_TEST: ${{ inputs.short_test }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Unpack project zip
         run: |
           set -e
-          echo "Files in repo:"; find . -not -path './.git/*' -type f | head -50
           Z=$(find . -not -path './.git/*' -iname '*.zip' | head -1)
           [ -n "$Z" ] || { echo "ERROR: no .zip file found in the repository"; exit 1; }
           echo "Using zip: $Z"
           mkdir proj && unzip -q "$Z" -d proj
           B=$(find proj -name build.sh | head -1)
           [ -n "$B" ] || { echo "build.sh not found inside the zip"; exit 1; }
-          P=$(dirname "$B")
+          P=$(cd "$(dirname "$B")" && pwd)
           echo "P=$P" >> $GITHUB_ENV
-          mkdir -p "$P/video" "$P/sce_sys"
-          # images anywhere in the zip -> sce_sys
+          mkdir -p "$P/video" "$P/sce_sys" "$P/src"
           for f in icon0.png pic0.png pic1.png; do
             F=$(find proj -name "$f" | head -1)
-            [ -n "$F" ] && [ "$F" != "$P/sce_sys/$f" ] && cp "$F" "$P/sce_sys/$f" || true
+            if [ -n "$F" ] && [ "$(realpath "$F")" != "$(realpath -m "$P/sce_sys/$f")" ]; then cp "$F" "$P/sce_sys/$f"; fi
           done
-          # video: if not named input.*, take the first video file found
           if ! ls "$P"/video/input.* >/dev/null 2>&1; then
             V=$(find proj -type f \( -iname "*.mp4" -o -iname "*.mkv" -o -iname "*.avi" -o -iname "*.mov" -o -iname "*.webm" \) | head -1)
             [ -n "$V" ] || { echo "No video found in the zip"; exit 1; }
@@ -44,7 +49,6 @@ jobs:
           set -e
           API=https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest
           curl -s "$API" > rel.json
-          echo "Assets:"; jq -r '.assets[].name' rel.json
           URL=$(jq -r '[.assets[].browser_download_url | select(test("linux";"i"))][0] // .assets[0].browser_download_url' rel.json)
           echo "Using: $URL"
           mkdir -p $HOME/oo && cd $HOME/oo
@@ -53,40 +57,93 @@ jobs:
             *.zip) unzip -q tc.bin ;;
             *) tar xzf tc.bin ;;
           esac
-          ls $HOME/oo | head
           LX=$(find $HOME/oo -name link.x | head -1)
-          echo "link.x at: $LX"
           TC=$(dirname "$LX")
           chmod -R +x "$TC/bin" || true
           echo "OO_PS4_TOOLCHAIN=$TC" >> $GITHUB_ENV
+          echo "--- prx files in toolchain ---"; find "$TC" -iname '*.prx' | head -20
 
-      - name: Patch Makefile for new toolchain
+      - name: Build (self-contained, does not use build.sh)
         run: |
-          {
-            echo 'TC := $(OO_PS4_TOOLCHAIN)'
-            echo 'OUT := build'
-            echo 'CFLAGS := -target x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c -isysroot $(TC) -isystem $(TC)/include -O2'
-            echo 'LDFLAGS := -m elf_x86_64 -pie --script $(TC)/link.x --eh-frame-hdr -L$(TC)/lib'
-            echo 'LIBS := -lc -lkernel -lSceVideoOut -lSceAudioOut -lSceUserService -lSceSysmodule'
-            echo ''
-            echo 'all: $(OUT)/eboot.elf'
-            echo '$(OUT)/main.o: src/main.c src/pl_mpeg.h'
-            printf '\tmkdir -p $(OUT)\n'
-            printf '\tclang $(CFLAGS) -o $@ $<\n'
-            echo '$(OUT)/eboot.elf: $(OUT)/main.o'
-            printf '\tld.lld $(LDFLAGS) $(TC)/lib/crt1.o $< $(LIBS) -o $@\n'
-          } > "$P/Makefile"
-          cat -A "$P/Makefile" | head -20
-          # newer create-fself has no --paramsfo flag; use --paid instead
-          sed -i 's| --paramsfo pkg/sce_sys/param.sfo| --paid 0x3800000000000011|' "$P/build.sh"
-          grep -n "create-fself" "$P/build.sh"
-          # gp4 must live inside pkg/ so file paths resolve relative to pkg/
-          sed -i 's|-out \.\./gta6\.gp4|-out gta6.gp4|' "$P/build.sh"
-          sed -i 's|pkg_build gta6\.gp4 \.|pkg_build pkg/gta6.gp4 .|' "$P/build.sh"
-          # write the .gp4 ourselves (create-gp4 output lacks the directory entries PkgTool needs)
-          cat > "$P/mkgp4.sh" <<'MKEOF'
-          #!/bin/bash
-          CID="$1"; OUT="$2"; shift 2
+          set -e
+          cd "$P"
+          BIN="$OO_PS4_TOOLCHAIN/bin/linux"
+          TC="$OO_PS4_TOOLCHAIN"
+          TITLE="GTA VI"; TITLE_ID="GTAV60007"; CONTENT_ID="IV0000-GTAV60007_00-GTAVIVIDEO000000"
+          find . -type f -exec touch {} +
+
+          echo "== 1) convert video =="
+          INPUT=$(ls video/input.* | head -n1)
+          TOPT=""; [ "$SHORT_TEST" = "true" ] && TOPT="-t 10" && echo "(test mode: 10 seconds only)"
+          ffmpeg -nostats -loglevel error -y -i "$INPUT" $TOPT \
+            -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2" \
+            -r 30 -c:v mpeg1video -b:v 3500k -c:a mp2 -ar 48000 -ac 2 -b:a 192k -f mpeg video/video.mpg
+          ls -la video/video.mpg
+
+          echo "== 2) images (force exact size + PNG RGBA) =="
+          norm() { # in out width height padcolor
+            ffmpeg -nostats -loglevel error -y -i "$1" \
+              -vf "format=rgba,scale=$3:$4:force_original_aspect_ratio=decrease,pad=$3:$4:(ow-iw)/2:(oh-ih)/2:color=$5,format=rgba" \
+              -frames:v 1 -update 1 -pix_fmt rgba "$2"
+          }
+          rm -rf pkg && mkdir -p pkg/sce_sys pkg/video
+          if [ ! -f sce_sys/icon0.png ]; then
+            ffmpeg -nostats -loglevel error -y -f lavfi -i color=c=0x203060:s=512x512 -frames:v 1 -update 1 sce_sys/icon0.png
+          fi
+          norm sce_sys/icon0.png pkg/sce_sys/icon0.png 512 512 black@0
+          EXTRA=""
+          for f in pic0.png pic1.png; do
+            if [ -f "sce_sys/$f" ]; then
+              norm "sce_sys/$f" "pkg/sce_sys/$f" 1920 1080 black
+              EXTRA="$EXTRA sce_sys/$f"
+            fi
+          done
+          for f in pkg/sce_sys/*.png; do
+            echo "$f:"; ffprobe -v error -show_entries stream=width,height,pix_fmt -of csv=p=0 "$f"
+          done
+
+          echo "== 3) param.sfo =="
+          S="$BIN/PkgTool.Core sfo_setentry pkg/sce_sys/param.sfo"
+          $BIN/PkgTool.Core sfo_new pkg/sce_sys/param.sfo
+          $S APP_TYPE --type Integer --maxsize 4 --value 0
+          $S APP_VER --type Utf8 --maxsize 8 --value "01.00"
+          $S ATTRIBUTE --type Integer --maxsize 4 --value 0
+          $S CATEGORY --type Utf8 --maxsize 4 --value "gd"
+          $S CONTENT_ID --type Utf8 --maxsize 48 --value "$CONTENT_ID"
+          $S DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+          $S FORMAT --type Utf8 --maxsize 4 --value "obs"
+          $S PARENTAL_LEVEL --type Integer --maxsize 4 --value 1
+          $S SYSTEM_VER --type Integer --maxsize 4 --value 0
+          $S TITLE --type Utf8 --maxsize 128 --value "$TITLE"
+          $S TITLE_ID --type Utf8 --maxsize 12 --value "$TITLE_ID"
+          $S VERSION --type Utf8 --maxsize 8 --value "01.00"
+
+          echo "== 4) compile =="
+          mkdir -p build
+          clang -target x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c \
+            -isysroot "$TC" -isystem "$TC/include" -O2 -o build/main.o src/main.c
+          ld.lld -m elf_x86_64 -pie --script "$TC/link.x" --eh-frame-hdr -L"$TC/lib" \
+            "$TC/lib/crt1.o" build/main.o -lc -lkernel -lSceVideoOut -lSceAudioOut -lSceUserService -lSceSysmodule \
+            -o build/eboot.elf
+          $BIN/create-fself -in=build/eboot.elf -out=build/eboot.oelf --eboot pkg/eboot.bin --paid 0x3800000000000011
+          cp video/video.mpg pkg/video/
+          ls -la pkg/eboot.bin
+
+          echo "== 5) runtime libs (libc.prx etc.) =="
+          MODS=""
+          for m in libc.prx libSceFios2.prx; do
+            F=$(find "$TC" -iname "$m" | head -1)
+            if [ -n "$F" ]; then
+              mkdir -p pkg/sce_module; cp "$F" "pkg/sce_module/$m"; MODS="$MODS sce_module/$m"
+            else
+              echo "WARNING: $m not found in toolchain"
+            fi
+          done
+
+          echo "== 6) gp4 =="
+          cd pkg
+          FILES="eboot.bin sce_sys/param.sfo sce_sys/icon0.png video/video.mpg$EXTRA$MODS"
+          for f in $FILES; do [ -f "$f" ] || { echo "MISSING FILE in pkg: $f"; exit 1; }; done
           {
             echo '<?xml version="1.0"?>'
             echo '<psproject fmt="gp4" version="1000">'
@@ -94,26 +151,43 @@ jobs:
             echo '    <volume_type>pkg_ps4_app</volume_type>'
             echo '    <volume_id>PS4VOLUME</volume_id>'
             echo "    <volume_ts>$(date '+%Y-%m-%d %H:%M:%S')</volume_ts>"
-            echo "    <package content_id=\"$CID\" passcode=\"00000000000000000000000000000000\" storage_type=\"digital50\" app_type=\"full\" />"
+            echo "    <package content_id=\"$CONTENT_ID\" passcode=\"00000000000000000000000000000000\" storage_type=\"digital50\" app_type=\"full\" />"
             echo '    <chunk_info chunk_count="1" scenario_count="1">'
             echo '      <chunks><chunk id="0" label="Chunk #0" /></chunks>'
             echo '      <scenarios default_id="0"><scenario id="0" type="sp" initial_chunk_count="1" label="Scenario #0">0</scenario></scenarios>'
             echo '    </chunk_info>'
             echo '  </volume>'
             echo '  <files img_no="0">'
-            for f in "$@"; do echo "    <file targ_path=\"$f\" orig_path=\"$f\" />"; done
+            for f in $FILES; do echo "    <file targ_path=\"$f\" orig_path=\"$f\" />"; done
             echo '  </files>'
             echo '  <rootdir>'
-            for d in $(for f in "$@"; do dirname "$f"; done | grep -v '^\.$' | sort -u); do echo "    <dir targ_name=\"$d\" />"; done
+            for d in $(for f in $FILES; do dirname "$f"; done | grep -v '^\.$' | sort -u); do echo "    <dir targ_name=\"$d\" />"; done
             echo '  </rootdir>'
             echo '</psproject>'
-          } > "$OUT"
-          MKEOF
-          sed -i '/create-gp4/c\bash ../mkgp4.sh "$CONTENT_ID" gta6.gp4 eboot.bin sce_sys/param.sfo sce_sys/icon0.png video/video.mpg $EXTRA; cat gta6.gp4' "$P/build.sh"
-          grep -n "gp4" "$P/build.sh"
+          } > gta6.gp4
+          cat gta6.gp4
+          cd ..
 
-      - name: Build
-        run: cd "$P" && chmod +x build.sh && ./build.sh
+          echo "== 7) package =="
+          if ! $BIN/PkgTool.Core pkg_build pkg/gta6.gp4 . ; then
+            echo "!! first attempt failed, trying with create-gp4 output"
+            cd pkg
+            $BIN/create-gp4 -out gta6.gp4 --content-id="$CONTENT_ID" --files "$FILES"
+            cat gta6.gp4
+            cd ..
+            $BIN/PkgTool.Core pkg_build pkg/gta6.gp4 .
+          fi
+
+          echo "== 8) checks =="
+          for p in *.pkg; do
+            $BIN/PkgTool.Core pkg_listentries "$p" || echo "(pkg_listentries not available)"
+            $BIN/PkgTool.Core pkg_validate "$p" || echo "(pkg_validate failed or not available)"
+          done
+          {
+            ls -la *.pkg; sha256sum *.pkg; echo
+            echo "--- files inside ---"; (cd pkg && find . -type f -exec ls -la {} +); echo
+            cat pkg/gta6.gp4
+          } | tee report.txt
 
       - name: Upload result
         uses: actions/upload-artifact@v4
@@ -121,4 +195,4 @@ jobs:
           name: GTA_VI_result
           path: |
             ${{ env.P }}/*.pkg
-            ${{ env.P }}/pkg/
+            ${{ env.P }}/report.txt
